@@ -1,0 +1,1095 @@
+diff --git a/mobile/app.json b/mobile/app.json
+--- a/mobile/app.json
++++ b/mobile/app.json
+@@ -2,14 +2,14 @@
+   "expo": {
+     "name": "Megy Prints 2.0 (dev)",
+     "slug": "megyprints-2",
+-    "version": "2.2.8",
++    "version": "2.2.9",
+     "scheme": "megyprints-dev",
+     "orientation": "portrait",
+     "icon": "./assets/icon.png",
+     "userInterfaceStyle": "light",
+     "android": {
+       "package": "com.megyprints.app.dev",
+-      "versionCode": 128,
++      "versionCode": 129,
+       "adaptiveIcon": {
+         "backgroundColor": "#B85C38",
+         "foregroundImage": "./assets/android-icon-foreground.png"
+diff --git a/mobile/modules/order-keeper/android/src/main/AndroidManifest.xml b/mobile/modules/order-keeper/android/src/main/AndroidManifest.xml
+--- a/mobile/modules/order-keeper/android/src/main/AndroidManifest.xml
++++ b/mobile/modules/order-keeper/android/src/main/AndroidManifest.xml
+@@ -11,6 +11,7 @@
+     <service
+       android:name="expo.modules.megyorderkeeper.OrderKeeperService"
+       android:exported="false"
++      android:stopWithTask="false"
+       android:foregroundServiceType="dataSync" />
+   </application>
+ </manifest>
+diff --git a/mobile/modules/order-keeper/android/src/main/java/expo/modules/megyorderkeeper/OrderKeeperService.kt b/mobile/modules/order-keeper/android/src/main/java/expo/modules/megyorderkeeper/OrderKeeperService.kt
+--- a/mobile/modules/order-keeper/android/src/main/java/expo/modules/megyorderkeeper/OrderKeeperService.kt
++++ b/mobile/modules/order-keeper/android/src/main/java/expo/modules/megyorderkeeper/OrderKeeperService.kt
+@@ -1,10 +1,12 @@
+ package expo.modules.megyorderkeeper
+ 
+-import android.app.Service
++import com.facebook.react.HeadlessJsTaskService
++import com.facebook.react.bridge.Arguments
++import com.facebook.react.jstasks.HeadlessJsTaskConfig
+ import android.content.Intent
+ import android.content.pm.ServiceInfo
+ import android.os.Build
+-import android.os.IBinder
++
+ import android.os.PowerManager
+ import androidx.core.app.ServiceCompat
+ 
+@@ -22,10 +24,10 @@
+  * lock: the screen may go dark, the work goes on), for at most WAKE_MS;
+  * without it the work all but stops once the screen turns off.
+  */
+-class OrderKeeperService : Service() {
++class OrderKeeperService : HeadlessJsTaskService() {
+   private var wakeLock: PowerManager.WakeLock? = null
+ 
+-  override fun onBind(intent: Intent?): IBinder? = null
++
+ 
+   private fun keepAwake() {
+     if (wakeLock?.isHeld == true) return
+@@ -63,7 +65,8 @@
+       // still goes on while the app is open.
+       stopSelf()
+     }
+-    return START_NOT_STICKY
++    if (intent == null) recoverUploads()
++    return START_STICKY
+   }
+ 
+   // Android 15: the day's dataSync time is used up.
+@@ -71,9 +74,13 @@
+     stopSelf()
+   }
+ 
+-  // The app was swiped away: its work stopped with it.
++  // Dismissing Recents removes the activity. Keep the transfer and JS runtime alive.
++  private fun recoverUploads() {
++    startTask(HeadlessJsTaskConfig("MegyRecoverOrderUploads", Arguments.createMap(), 0L, true))
++  }
++
+   override fun onTaskRemoved(rootIntent: Intent?) {
+-    stopSelf()
++    recoverUploads()
+   }
+ 
+   override fun onDestroy() {
+diff --git a/mobile/modules/order-keeper/index.ts b/mobile/modules/order-keeper/index.ts
+--- a/mobile/modules/order-keeper/index.ts
++++ b/mobile/modules/order-keeper/index.ts
+@@ -34,6 +34,10 @@
+ let running: Promise<void> | null = null;
+ let release: (() => void) | null = null;
+ if (native) {
++  AppRegistry.registerHeadlessTask('MegyRecoverOrderUploads', () => async () => {
++    const { recoverSavedOrders } = await import('../../src/lib/checkout/savedSend');
++    await recoverSavedOrders();
++  });
+   AppRegistry.registerHeadlessTask(KEEPER_TASK, () => () => running ?? Promise.resolve());
+ }
+ 
+diff --git a/mobile/package.json b/mobile/package.json
+--- a/mobile/package.json
++++ b/mobile/package.json
+@@ -2,7 +2,7 @@
+   "name": "megyprints-mobile",
+   "version": "2.0.0",
+   "private": true,
+-  "main": "expo-router/entry",
++  "main": "index.js",
+   "scripts": {
+     "start": "expo start",
+     "android": "expo run:android",
+diff --git a/mobile/src/app/_layout.tsx b/mobile/src/app/_layout.tsx
+--- a/mobile/src/app/_layout.tsx
++++ b/mobile/src/app/_layout.tsx
+@@ -1,8 +1,8 @@
+ import { router, Stack, useRouter } from 'expo-router';
+ import { StatusBar } from 'expo-status-bar';
+-import { useLayoutEffect } from 'react';
++import { useEffect, useLayoutEffect } from 'react';
+ import { BuilderProvider } from '../builder/BuilderProvider';
+-import { AuthProvider } from '../lib/auth';
++import { AuthProvider, useAuth } from '../lib/auth';
+ import { useAppUpdatePrompt } from '../lib/appUpdate';
+ import { useAskBeforeClosing } from '../lib/closeAsk';
+ import { DraftProvider } from '../lib/draftStore';
+@@ -11,6 +11,13 @@
+ import { colors } from '../lib/theme';
+ 
+ /** Keeps the shared router bound after Android rebuilds the screen (routerBinding.ts). */
++function RecoverOrderUploads() {
++  const { session } = useAuth();
++  useEffect(() => {
++    if (session?.user.id) void import('../lib/checkout/savedSend').then(m => m.recoverSavedOrders()).catch(() => {});
++  }, [session?.user.id]);
++  return null;
++}
+ function KeepRouterBound() {
+   const live = useRouter();
+   useLayoutEffect(() => {
+@@ -46,6 +53,7 @@
+         <BuilderProvider>
+           <StatusBar style="dark" />
+           <KeepRouterBound />
++          <RecoverOrderUploads />
+           <AskBeforeClosing />
+           <AskAboutUpdates />
+           <Stack
+diff --git a/mobile/src/app/album-cover.tsx b/mobile/src/app/album-cover.tsx
+--- a/mobile/src/app/album-cover.tsx
++++ b/mobile/src/app/album-cover.tsx
+@@ -25,7 +25,7 @@
+ import { isMiniSize } from '@web/lib/megyMini';
+ import { Button } from '../components/Button';
+ import { CoverPhotoGrid } from '../components/CoverPhotoGrid';
+-import { GuideHint } from '../guide/GuideHint';
++import { GuideTarget } from '../guide/GuideHint';
+ import { useBuilder } from '../builder/BuilderProvider';
+ import { albumMade, chooseCover, coverPhotoId, coverStepNext, coverTitle, photosIn, saveStep, setCoverTitleText } from '../builder/albumFlow';
+ import { useCoverPhotos } from '../builder/useCoverPhotos';
+@@ -117,12 +117,13 @@
+       <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
+         <Text style={styles.title}>Design your cover</Text>
+         <Text style={styles.sub} testID="cover-one-photo">Pick 1 photo for the front cover</Text>
+-        {!onCover && photos.length > 0 && <GuideHint>Which photo should go on the cover?</GuideHint>}
+ 
+         {/* The photos ABOVE the cover, a grid you scroll down (owner, 2026-11-04). */}
+         {photos.length > 0 && (
+           <View style={styles.row}>
+-            <CoverPhotoGrid photos={photos} best={best} onCover={onCover} onPick={(p) => chooseCover(builder, p.id)} pad={space.lg} />
++            <GuideTarget hint={(!onCover) && ('Which photo should go on the cover?')} top>
++              <CoverPhotoGrid photos={photos} best={best} onCover={onCover} onPick={(p) => chooseCover(builder, p.id)} pad={space.lg} />
++            </GuideTarget>
+           </View>
+         )}
+ 
+@@ -151,8 +152,9 @@
+         )}
+       </ScrollView>
+       <SafeAreaView edges={['bottom']} style={styles.bar}>
+-        {onCover && next.go === 'make' && !needsHighlight && <GuideHint>Ready? Make your album here.</GuideHint>}
+-        <Button label={needsHighlight ? 'Choose highlight photo' : next.label} onPress={once(goOn)} testID="cover-next" />
++        <GuideTarget hint={(onCover && next.go === 'make' && !needsHighlight) && ('Ready? Make your album here.')}>
++          <Button label={needsHighlight ? 'Choose highlight photo' : next.label} onPress={once(goOn)} testID="cover-next" />
++        </GuideTarget>
+       </SafeAreaView>
+     </View>
+   );
+diff --git a/mobile/src/app/album-name.tsx b/mobile/src/app/album-name.tsx
+--- a/mobile/src/app/album-name.tsx
++++ b/mobile/src/app/album-name.tsx
+@@ -14,7 +14,7 @@
+ import { cleanAlbumName, isAlbumNameReady, MAX_ALBUM_NAME_LENGTH } from '@web/lib/albumName';
+ import { COMMON_THEMES, isAlbumThemeReady, isCommonTheme, MAX_THEME_LENGTH } from '@web/lib/albumThemeRules';
+ import { Button } from '../components/Button';
+-import { GuideHint } from '../guide/GuideHint';
++import { GuideTarget } from '../guide/GuideHint';
+ import { useBuilder } from '../builder/BuilderProvider';
+ import { nameAlbum, occasionOf, saveStep } from '../builder/albumFlow';
+ import { colors, space } from '../lib/theme';
+@@ -50,42 +50,45 @@
+         <Text style={styles.lead}>Give your album a name. Then pick the occasion: Megy writes the quotes on your pages to match it.</Text>
+ 
+         <Text style={styles.label}>Album name</Text>
+-        {!nameReady && <GuideHint>What would you like to call your album?</GuideHint>}
+-        <TextInput
+-          value={name}
+-          onChangeText={setName}
+-          maxLength={MAX_ALBUM_NAME_LENGTH}
+-          placeholder="e.g. Maria's Debut, Our Boracay Trip"
+-          placeholderTextColor="#9A948C"
+-          style={[styles.input, nudged && !nameReady && styles.inputMissing]}
+-          returnKeyType="done"
+-          testID="album-name"
+-        />
++        <GuideTarget hint={(!nameReady) && ('What would you like to call your album?')}>
++          <TextInput
++            value={name}
++            onChangeText={setName}
++            maxLength={MAX_ALBUM_NAME_LENGTH}
++            placeholder="e.g. Maria's Debut, Our Boracay Trip"
++            placeholderTextColor="#9A948C"
++            style={[styles.input, nudged && !nameReady && styles.inputMissing]}
++            returnKeyType="done"
++            testID="album-name"
++          />
++        </GuideTarget>
+         <Text style={styles.hint}>It's how you'll find this album again in My albums when you are signed in.</Text>
+ 
+         <Text style={styles.question}>Pick the occasion. Megy writes the quotes on your pages to match it. You can change it later, but not skip it.</Text>
+-        {nameReady && !themeReady && !otherOpen && <GuideHint>Which occasion fits your photos?</GuideHint>}
+-        <View style={[styles.chips, nudged && !themeReady && styles.chipsMissing]} accessibilityRole="radiogroup">
+-          {COMMON_THEMES.map((t) => {
+-            const on = !otherOpen && occasion === t;
+-            return (
+-              <Pressable key={t} accessibilityRole="radio" accessibilityState={{ checked: on }} onPress={() => { setOtherOpen(false); setOccasion(t); }}
+-                style={[styles.chip, on && styles.chipOn]} testID={`occasion-${t}`}>
+-                <Text style={[styles.chipText, on && styles.chipTextOn]}>{t}</Text>
+-              </Pressable>
+-            );
+-          })}
+-          <Pressable accessibilityRole="radio" accessibilityState={{ checked: otherOpen }} onPress={() => { setOtherOpen(true); if (isCommonTheme(occasion)) setOccasion(''); }}
+-            style={[styles.chip, otherOpen && styles.chipOn]} testID="occasion-other">
+-            <Text style={[styles.chipText, otherOpen && styles.chipTextOn]}>Something else</Text>
+-          </Pressable>
+-        </View>
++        <GuideTarget hint={(nameReady && !themeReady && !otherOpen) && ('Which occasion fits your photos?')} top>
++          <View style={[styles.chips, nudged && !themeReady && styles.chipsMissing]} accessibilityRole="radiogroup">
++            {COMMON_THEMES.map((t) => {
++              const on = !otherOpen && occasion === t;
++              return (
++                <Pressable key={t} accessibilityRole="radio" accessibilityState={{ checked: on }} onPress={() => { setOtherOpen(false); setOccasion(t); }}
++                  style={[styles.chip, on && styles.chipOn]} testID={`occasion-${t}`}>
++                  <Text style={[styles.chipText, on && styles.chipTextOn]}>{t}</Text>
++                </Pressable>
++              );
++            })}
++            <Pressable accessibilityRole="radio" accessibilityState={{ checked: otherOpen }} onPress={() => { setOtherOpen(true); if (isCommonTheme(occasion)) setOccasion(''); }}
++              style={[styles.chip, otherOpen && styles.chipOn]} testID="occasion-other">
++              <Text style={[styles.chipText, otherOpen && styles.chipTextOn]}>Something else</Text>
++            </Pressable>
++          </View>
++        </GuideTarget>
+         {otherOpen && (
+           <View>
+             <Text style={styles.label}>What is it about?</Text>
+-            {nameReady && !themeReady && <GuideHint>Describe the occasion here.</GuideHint>}
+-            <TextInput value={occasion} onChangeText={setOccasion} maxLength={MAX_THEME_LENGTH} autoFocus
+-              placeholder="e.g. Beach trip, Debut, Reunion, Lola's 80th" placeholderTextColor="#9A948C" style={styles.input} testID="occasion-text" />
++            <GuideTarget hint={(nameReady && !themeReady) && ('Describe the occasion here.')}>
++              <TextInput value={occasion} onChangeText={setOccasion} maxLength={MAX_THEME_LENGTH} autoFocus
++                placeholder="e.g. Beach trip, Debut, Reunion, Lola's 80th" placeholderTextColor="#9A948C" style={styles.input} testID="occasion-text" />
++            </GuideTarget>
+             <Text style={styles.hint}>A few words is plenty. The quotes take their cue from this.</Text>
+           </View>
+         )}
+@@ -99,8 +102,9 @@
+         </Text>
+       </ScrollView>
+       <SafeAreaView edges={['bottom']} style={styles.bar}>
+-        {ready && <GuideHint>Next, choose your album size.</GuideHint>}
+-        <Button label="Next" onPress={next} testID="name-next" />
++        <GuideTarget hint={(ready) && ('Next, choose your album size.')}>
++          <Button label="Next" onPress={next} testID="name-next" />
++        </GuideTarget>
+       </SafeAreaView>
+     </KeyboardAvoidingView>
+   );
+diff --git a/mobile/src/app/album-size.tsx b/mobile/src/app/album-size.tsx
+--- a/mobile/src/app/album-size.tsx
++++ b/mobile/src/app/album-size.tsx
+@@ -37,7 +37,7 @@
+ import type { AlbumSizePreset } from '@web/pages/builder/types';
+ import { Button } from '../components/Button';
+ import { useBuilder } from '../builder/BuilderProvider';
+-import { GuideHint } from '../guide/GuideHint';
++import { GuideTarget } from '../guide/GuideHint';
+ import { miniPagesTap, offerableSizes, pagesHoldPhotos, remakeMiniAt, resizeMadeAlbum, saveStep, SIZE_LINE, sizePhotosPerPage, sizeTap } from '../builder/albumFlow';
+ import { supabase, supabaseConfigured } from '../lib/supabase';
+ import { colors, space } from '../lib/theme';
+@@ -195,35 +195,36 @@
+         {launch && <Text style={styles.launch} testID="size-launch">{launchLine(launch)}</Text>}
+         {resizing && <Text style={styles.said} testID="size-resizing">Laying out every page again for the new size…</Text>}
+         {!resizing && said && <Text style={styles.said} testID="size-said">{said}</Text>}
+-        {!fromAlbum && <GuideHint>Choose a size for your printed album.</GuideHint>}
+         {sizes.map((s) => {
+           const on = s.preset === builder.albumSize;
+           const from = startsAt(prices, s.preset);
+           const regular = startsAtRegular(prices, s.preset);
+           return (
+-            <Pressable key={s.preset} accessibilityRole="radio" accessibilityState={{ checked: on, busy: resizing === s.preset }} onPress={() => pick(s)}
+-              style={[styles.card, on && styles.cardOn]} testID={`size-${s.preset}`}>
+-              <View style={styles.cardTop}>
+-                <View style={[styles.shape, s.category === 'landscape' ? styles.landscape : s.category === 'portrait' ? styles.portrait : styles.square]} />
+-                <View style={styles.cardWords}>
+-                  <Text style={styles.name}>{s.name}</Text>
+-                  <Text style={styles.perPage}>{sizePhotosPerPage(s.preset)}</Text>
+-                  {from !== null && <Text style={styles.price} testID={`size-price-${s.preset}`}>{startsAtLine(from)}</Text>}
+-                  {from !== null && regular !== null && (
+-                    <Text style={styles.regular} testID={`size-regular-${s.preset}`}>
+-                      Regular price <Text style={styles.regularWas}>{peso(regular)}</Text>
+-                      {launch && <Text style={styles.off} testID={`size-off-${s.preset}`}>{`  ${launchOff(launch)}`}</Text>}
+-                    </Text>
+-                  )}
+-                  {from !== null && videosValue !== null && (
+-                    <Text style={styles.videos} testID={`size-videos-${s.preset}`}>{FREE_QR_MEMORIES} free videos ({peso(videosValue)} value)</Text>
+-                  )}
++            <GuideTarget hint={(!fromAlbum && s === sizes[0]) && ('Choose a size for your printed album.')} key={s.preset}>
++              <Pressable accessibilityRole="radio" accessibilityState={{ checked: on, busy: resizing === s.preset }} onPress={() => pick(s)}
++                style={[styles.card, on && styles.cardOn]} testID={`size-${s.preset}`}>
++                <View style={styles.cardTop}>
++                  <View style={[styles.shape, s.category === 'landscape' ? styles.landscape : s.category === 'portrait' ? styles.portrait : styles.square]} />
++                  <View style={styles.cardWords}>
++                    <Text style={styles.name}>{s.name}</Text>
++                    <Text style={styles.perPage}>{sizePhotosPerPage(s.preset)}</Text>
++                    {from !== null && <Text style={styles.price} testID={`size-price-${s.preset}`}>{startsAtLine(from)}</Text>}
++                    {from !== null && regular !== null && (
++                      <Text style={styles.regular} testID={`size-regular-${s.preset}`}>
++                        Regular price <Text style={styles.regularWas}>{peso(regular)}</Text>
++                        {launch && <Text style={styles.off} testID={`size-off-${s.preset}`}>{`  ${launchOff(launch)}`}</Text>}
++                      </Text>
++                    )}
++                    {from !== null && videosValue !== null && (
++                      <Text style={styles.videos} testID={`size-videos-${s.preset}`}>{FREE_QR_MEMORIES} free videos ({peso(videosValue)} value)</Text>
++                    )}
++                  </View>
++                  {resizing === s.preset ? <ActivityIndicator color={colors.accent} />
++                    : on && <Text style={styles.tick} accessibilityLabel="Picked">✓</Text>}
+                 </View>
+-                {resizing === s.preset ? <ActivityIndicator color={colors.accent} />
+-                  : on && <Text style={styles.tick} accessibilityLabel="Picked">✓</Text>}
+-              </View>
+-              {SIZE_LINE[s.preset] && <Text style={styles.line}>{SIZE_LINE[s.preset]}</Text>}
+-            </Pressable>
++                {SIZE_LINE[s.preset] && <Text style={styles.line}>{SIZE_LINE[s.preset]}</Text>}
++              </Pressable>
++            </GuideTarget>
+           );
+         })}
+         {(() => {
+diff --git a/mobile/src/app/index.tsx b/mobile/src/app/index.tsx
+--- a/mobile/src/app/index.tsx
++++ b/mobile/src/app/index.tsx
+@@ -16,7 +16,7 @@
+ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+ import { releasePickedFiles } from '../../modules/photo-files';
+ import { useBuilder } from '../builder/BuilderProvider';
+-import { GuideHint } from '../guide/GuideHint';
++import { GuideTarget } from '../guide/GuideHint';
+ import { LegalLinks } from '../components/LegalLinks';
+ import { albumInProgress, resumeRoute, startNewNote } from '../builder/albumFlow';
+ import { AlbumsCard, CardButton, EventsCard, INK, StartCreating } from '../home/HomeCards';
+@@ -170,14 +170,16 @@
+               <AlbumsCard>
+                 {inProgress ? (
+                   <>
+-                    <StartCreating label={HOME.continueAlbum} sparkle={false} onPress={continueAlbum} testID="continue-album" />
+-                    <GuideHint side="below">Continue your first album here.</GuideHint>
++                    <GuideTarget hint={'Continue your first album here.'} right>
++                      <StartCreating label={HOME.continueAlbum} sparkle={false} onPress={continueAlbum} testID="continue-album" />
++                    </GuideTarget>
+                     <CardButton label={HOME.newAlbum} onPress={askStartNew} testID="new-album" tall={false} />
+                   </>
+                 ) : (
+                   <>
+-                    <StartCreating onPress={() => go('/album-name')} testID="make-album" />
+-                    <GuideHint side="below">Hi, I’m Megy! Start your album here.</GuideHint>
++                    <GuideTarget hint={'Hi, I’m Megy! Start your album here.'} right>
++                      <StartCreating onPress={() => go('/album-name')} testID="make-album" />
++                    </GuideTarget>
+                   </>
+                 )}
+               </AlbumsCard>
+diff --git a/mobile/src/app/order.tsx b/mobile/src/app/order.tsx
+--- a/mobile/src/app/order.tsx
++++ b/mobile/src/app/order.tsx
+@@ -52,6 +52,7 @@
+ import { AddressFields } from '../components/checkout/AddressFields';
+ import { CoverThumb } from '../components/checkout/CoverThumb';
+ import { Field } from '../components/checkout/Field';
++import { OrderDone } from '../components/checkout/OrderDone';
+ import { PaymentStep } from '../components/checkout/PaymentStep';
+ import { PlaceProgressBar } from '../components/checkout/PlaceProgressBar';
+ import { Sending } from '../components/checkout/Sending';
+@@ -88,7 +89,7 @@
+ import { dropEventLink, readEventLink, saveEventLink } from '../lib/events/albumEventLink';
+ import * as EV from '../lib/events/eventDeal';
+ import { ClipTooBigError, MissingClipError, missingClipMessage, tooBigClipMessage, type ClipQuality } from '../lib/memories/clips';
+-import { allSentBody, allSentTitle, FINISH_LOAD_FAILED, FINISH_SENDING, finishAlbum, finishEndsOnPayment, finishPlan, listUnsentOrders, loadFinishOrder, NEW_ORDER_INSTEAD, unsentBody, unsentHeadline, type FinishOrderRow, type UnsentOrder, retryFinishesSavedOrder, savedOrderNote, SAVED_ORDER_LOAD_FAILED } from '../lib/checkout/unsentOrders';
++import { FINISH_LOAD_FAILED, FINISH_SENDING, finishAlbum, finishEndsOnPayment, finishPlan, listUnsentOrders, loadFinishOrder, NEW_ORDER_INSTEAD, unsentBody, unsentHeadline, type FinishOrderRow, type UnsentOrder, retryFinishesSavedOrder, savedOrderNote, SAVED_ORDER_LOAD_FAILED } from '../lib/checkout/unsentOrders';
+ import { isOrderBeingSent, LEAVE_SCREEN, LEAVE_SENDING_LINE, LEAVE_SENDING_TITLE, STAY_HERE } from '../lib/checkout/backgroundSend';
+ import type { CheckoutAlbum } from '../lib/checkout/orderPayload';
+ 
+@@ -147,7 +148,8 @@
+   const [placedOrder, setPlacedOrder] = useState<PlacedOrder | null>(null);
+   // The end: a tester order placed, or a payment sent, or (allSent) an order
+   // already paid that Finish sending made whole.
+-  const [done, setDone] = useState<{ number: string; test: boolean; receiptError: string | null; booking?: string; allSent?: boolean } | null>(null);
++  const [receivedOrder, setReceivedOrder] = useState<string | null>(null);
++  const [done, setDone] = useState<{ id: string; number: string; test: boolean; receiptError: string | null; booking?: string; allSent?: boolean } | null>(null);
+   const b = own?.builder;
+   const album = useMemo(() => (ordersOwn && b
+     // Until the account's copy is read, a stand-in row with the album's id:
+@@ -569,16 +571,17 @@
+           if (!fo) { const p = payAfterPlacing(o, price.payTotal); setPlacedAmount(p.amount); setPriceMoved(p.changed); }
+         }}
+         onSent={(r) => {
++          setReceivedOrder(r.order.id);
+           placedRef.current = r.order;
+           setPlacedOrder(r.order);
+           if (fo) {
+             // Whole now: its payment step while it still waits for one, else "all sent".
+             setFinishOrder(null); setFinishAlbumNow(null); setUnsent(null);
+             if (finishEndsOnPayment(fo)) { setPayAfterFinish(true); setStep('payment'); return; }
+-            setDone({ number: r.order.order_number, test: false, receiptError: null, allSent: true }); setStep('done'); return;
++            setDone({ id: r.order.id, number: r.order.order_number, test: false, receiptError: null, allSent: true }); setStep('done'); return;
+           }
+-          if (r.paidByTester) { setDone({ number: r.order.order_number, test: true, receiptError: null }); setStep('done'); return; }
+-          if (r.paidByBooking && eventLink) { setDone({ number: r.order.order_number, test: false, receiptError: null, booking: eventLink.bookingNumber }); setStep('done'); return; }
++          if (r.paidByTester) { setDone({ id: r.order.id, number: r.order.order_number, test: true, receiptError: null }); setStep('done'); return; }
++          if (r.paidByBooking && eventLink) { setDone({ id: r.order.id, number: r.order.order_number, test: false, receiptError: null, booking: eventLink.bookingNumber }); setStep('done'); return; }
+           setStep('payment');
+         }}
+         onFailed={(e) => {
+@@ -619,7 +622,7 @@
+   }
+ 
+   if (step === 'done' && done) {
+-    return <Done number={done.number} test={done.test} receiptError={done.receiptError} booking={done.booking} allSent={done.allSent} />;
++    return <OrderDone {...done} owner={userId} filesReceived={receivedOrder === done.id} />;
+   }
+ 
+   if (step === 'placed' && plan) {
+@@ -649,7 +652,7 @@
+   if (step === 'existing' && shownOrder) {
+     if (openOrderView(shownOrder) === 'pay') {
+       return <PaymentStep amount={askedToPay(shownOrder)} order={shownOrder} live={live} onBack={() => setStep('form')}
+-        onPaid={(receiptError) => { setDone({ number: shownOrder.order_number, test: false, receiptError }); setStep('done'); }} />;
++        onPaid={(receiptError) => { setDone({ id: shownOrder.id, number: shownOrder.order_number, test: false, receiptError }); setStep('done'); }} />;
+     }
+     return <ExistingOrder order={shownOrder} onBack={() => setStep('form')} />;
+   }
+@@ -659,10 +662,10 @@
+     const summary = { albumLine, breakdown: price.breakdown.items, total: price.total, wasTotal: price.wasTotal, shipsFree: !price.mini };
+     if (live && placedOrder) {
+       // After Finish sending the summary is the order's, not the album's now: left out.
+-      return <PaymentStep amount={placedAmount} order={{ id: placedOrder.id, order_number: placedOrder.order_number, created_at: new Date().toISOString() }} summary={payAfterFinish || priceMoved ? undefined : summary} live
++      return <PaymentStep filesReceived={receivedOrder === placedOrder.id} amount={placedAmount} order={{ id: placedOrder.id, order_number: placedOrder.order_number, created_at: new Date().toISOString() }} summary={payAfterFinish || priceMoved ? undefined : summary} live
+         note={priceMoved && !payAfterFinish ? PRICE_MOVED : undefined}
+         onBack={() => setStep('form')}
+-        onPaid={(receiptError) => { setDone({ number: placedOrder.order_number, test: false, receiptError }); setStep('done'); }} />;
++        onPaid={(receiptError) => { setDone({ id: placedOrder.id, number: placedOrder.order_number, test: false, receiptError }); setStep('done'); }} />;
+     }
+     return <PaymentStep amount={placedAmount} order={null} summary={summary} onBack={() => setStep('form')} />;
+   }
+@@ -927,28 +930,7 @@
+   );
+ }
+ 
+-/** The end of checkout, in the website's words (its tracking step's
+- *  headline): a tester order placed, or a payment sent for the shop to
+- *  confirm. */
+-function Done({ number, test, receiptError, booking, allSent }: { number: string; test: boolean; receiptError: string | null; booking?: string; allSent?: boolean }) {
+-  // An event album its booking paid for: the order is paid (the website's tracking headline for it).
+-  const title = allSent ? allSentTitle : booking ? trackOf({ status: 'paid' }).headline : test ? 'Test order placed' : "Thank you — we're confirming your payment";
+-  return (
+-    <ScrollView contentContainerStyle={styles.page} testID="order-done">
+-      <Text style={[styles.h1, styles.center]}>{title}</Text>
+-      <Text style={[styles.strong, styles.center]} testID="order-done-number">Order {number}</Text>
+-      {allSent
+-        ? <Text style={[styles.small, styles.center]} testID="order-all-sent">{allSentBody(number)}</Text>
+-        : booking
+-        ? <Text style={[styles.small, styles.center]} testID="order-paid-by-booking">{EV.paidByBooking(booking)}</Text>
+-        : test
+-          ? <Text style={[styles.small, styles.center]}>Thank you for testing Megy Prints!</Text>
+-          : <Text style={[styles.small, styles.center]}>We confirm transfers in our bank app during business hours, then print. Nothing is charged automatically.</Text>}
+-      {!!receiptError && <Text style={styles.error}>{receiptError}</Text>}
+-      <Button label="Done" onPress={() => { if (router.canDismiss?.()) router.dismissAll(); else router.replace('/'); }} testID="order-done-close" />
+-    </ScrollView>
+-  );
+-}
++
+ 
+ /* ══════════════ AN ORDER ALREADY PLACED, NOT WAITING FOR PAYMENT ══════════════ */
+ /** Where an order "Open order MP-…" opened is, in the website's words (the
+diff --git a/mobile/src/app/photos.tsx b/mobile/src/app/photos.tsx
+--- a/mobile/src/app/photos.tsx
++++ b/mobile/src/app/photos.tsx
+@@ -42,7 +42,7 @@
+ import { useGoToPreview } from '../builder/useGoToPreview';
+ import { Button } from '../components/Button';
+ import { PhotoCheckCard } from '../components/PhotoCheckCard';
+-import { GuideHint } from '../guide/GuideHint';
++import { GuideTarget } from '../guide/GuideHint';
+ import { Thumb } from '../components/Thumb';
+ import { useDraftPhotoCheck } from '../lib/draftPhotoCheck';
+ import { useDraft } from '../lib/draftStore';
+@@ -284,8 +284,9 @@
+           </>
+         ) : (
+           <>
+-            {!made && !going && <GuideHint>{step.main === 'next' ? 'Your photos are ready. Next, pick your cover.' : step.main === 'size' ? 'Adjust the page count for your photos.' : 'Choose the photos you want to print.'}</GuideHint>}
+-            <Button label={step.main === 'next' ? TO_COVER : step.mainLabel} onPress={once(goOn)} busy={going} testID="photos-main" />
++            <GuideTarget hint={(!made && !going) && (step.main === 'next' ? 'Your photos are ready. Next, pick your cover.' : step.main === 'size' ? 'Adjust the page count for your photos.' : 'Choose the photos you want to print.')}>
++              <Button label={step.main === 'next' ? TO_COVER : step.mainLabel} onPress={once(goOn)} busy={going} testID="photos-main" />
++            </GuideTarget>
+             {!made && step.secondLabel && <Button label={step.secondLabel} kind="plain" onPress={once(() => router.push('/pick-photos'))} testID="photos-add-more" />}
+             {step.suggestMini && <Button label={MINI_INSTEAD} kind="plain" onPress={toMini} testID="photos-to-mini" />}
+             {made && <Button label={KEEP_PAGES} kind="plain" onPress={once(keepPages)} testID="photos-keep-pages" />}
+diff --git a/mobile/src/app/pick-photos.tsx b/mobile/src/app/pick-photos.tsx
+--- a/mobile/src/app/pick-photos.tsx
++++ b/mobile/src/app/pick-photos.tsx
+@@ -19,7 +19,7 @@
+ import { AskForPhotos } from '../components/AskForPhotos';
+ import { useBuilder } from '../builder/BuilderProvider';
+ import { Button } from '../components/Button';
+-import { GuideHint } from '../guide/GuideHint';
++import { GuideTarget } from '../guide/GuideHint';
+ import { Thumb } from '../components/Thumb';
+ import { useDraft } from '../lib/draftStore';
+ import { accessToGiveBack, pickFromFiles } from '../lib/filePhotos';
+@@ -184,14 +184,14 @@
+         {formatCount(ids.length)} {photoWord(ids.length)} {limited ? 'you chose' : 'on this phone'}
+         {gallery.loadingMore ? ' (still opening more)' : ''}
+       </Text>
+-      {pickable > 0 && !picked && <GuideHint>Tap your favorites, or select them all here.</GuideHint>}
+       {pickable > 0 && (
+-        <Button
+-          label={everything ? 'Unselect all' : `Select all ${formatCount(pickable)} ${photoWord(pickable)}`}
+-          kind="plain"
+-          onPress={() => setSelection(everything ? nothingSelected() : everythingSelected())}
+-          testID="select-all"
+-        />
++        <GuideTarget hint={(!picked) && ('Tap your favorites, or select them all here.')}>
++          <Button label={everything ? 'Unselect all' : `Select all ${formatCount(pickable)} ${photoWord(pickable)}`}
++            kind="plain"
++            onPress={() => setSelection(everything ? nothingSelected() : everythingSelected())}
++            testID="select-all"
++          />
++        </GuideTarget>
+       )}
+       <Pressable accessibilityRole="button" onPress={fromFiles} style={styles.link} testID="files-link">
+         <Text style={styles.linkText}>Photos not here? Choose from Files</Text>
+@@ -223,9 +223,10 @@
+           {picked > 0 ? `${formatCount(picked)} ${photoWord(picked)} selected` : pickable > 0 ? TAP_TO_PICK : ALL_IN_ALBUM}
+         </Text>
+         <Text style={styles.progress}>{pickerProgress(draft.photos.length, picked, builder.albumSize, builder.miniPages)}</Text>
+-        {picked > 0 && !adding && <GuideHint>Add the photos you picked.</GuideHint>}
+         {picked > 0 && (
+-          <Button label={addPhotosLabel(picked)} busy={adding} onPress={() => { void addPicked(); }} testID="add-photos" />
++          <GuideTarget hint={(!adding) && ('Add the photos you picked.')}>
++            <Button label={addPhotosLabel(picked)} busy={adding} onPress={() => { void addPicked(); }} testID="add-photos" />
++          </GuideTarget>
+         )}
+       </SafeAreaView>
+     </View>
+diff --git a/mobile/src/components/AskForPhotos.tsx b/mobile/src/components/AskForPhotos.tsx
+--- a/mobile/src/components/AskForPhotos.tsx
++++ b/mobile/src/components/AskForPhotos.tsx
+@@ -1,3 +1,4 @@
++import { GuideTarget } from '../guide/GuideHint';
+ /* Pick photos without access yet: the way in (Android's question, or
+    Files), and what to do when it was not allowed.
+ 
+@@ -74,7 +75,9 @@
+           </>
+         ) : (
+           <>
+-            <Button label={ALLOW_PHOTOS} onPress={() => { void onAsk(); }} testID="allow-photos" />
++            <GuideTarget hint={'Tap here to choose which photos Megy can use.'}>
++              <Button label={ALLOW_PHOTOS} onPress={() => { void onAsk(); }} testID="allow-photos" />
++            </GuideTarget>
+             <Button label={FILES_INSTEAD} kind="plain" onPress={() => { void onFiles(); }} testID="files-instead" />
+           </>
+         )}
+diff --git a/mobile/src/components/CoverPhotoGrid.tsx b/mobile/src/components/CoverPhotoGrid.tsx
+--- a/mobile/src/components/CoverPhotoGrid.tsx
++++ b/mobile/src/components/CoverPhotoGrid.tsx
+@@ -23,7 +23,7 @@
+    Used by the cover step (app/album-cover.tsx) and Design your cover
+    (editor/cover/CoverScreen.tsx).
+    ══════════════════════════════════════════════════════════════════════════ */
+-import { useCallback, useRef } from 'react';
++import { useCallback, useRef, useState } from 'react';
+ import { FlatList, Pressable, StyleSheet, Text, useWindowDimensions, View, type LayoutChangeEvent } from 'react-native';
+ import type { UploadedPhoto } from '@web/pages/builder/types';
+ import { Thumb } from './Thumb';
+@@ -65,7 +65,8 @@
+   rows?: number;
+ }) {
+   const { width } = useWindowDimensions();
+-  const tile = gridTile(width, pad);
++  const [available, setAvailable] = useState(0);
++  const tile = gridTile(available || width, pad);
+   const rowH = tile + TILE_GAP;
+   const list = useRef<FlatList<UploadedPhoto>>(null);
+   // The photo on the cover when the screen opened: scrolled to once, then never again.
+@@ -80,7 +81,7 @@
+   }, [photos, tile]);
+ 
+   return (
+-    <View testID={`${target}-your-photos`}>
++    <View onLayout={e => setAvailable(e.nativeEvent.layout.width)} testID={`${target}-your-photos`}>
+       <Text style={[styles.label, { paddingHorizontal: pad }]} testID={`${target}-your-photos-line`}>{best ? WEBSITE_YOUR_PHOTOS : YOUR_PHOTOS}</Text>
+       <FlatList
+         ref={list}
+diff --git a/mobile/src/components/checkout/PaymentStep.tsx b/mobile/src/components/checkout/PaymentStep.tsx
+--- a/mobile/src/components/checkout/PaymentStep.tsx
++++ b/mobile/src/components/checkout/PaymentStep.tsx
+@@ -39,7 +39,9 @@
+  *  `amount` is null only for an order that has no saved total (placed before
+  *  the database saved it, 0055): the step says so, and how to learn it,
+  *  instead of making a total up. */
+-export function PaymentStep({ amount, order, summary, onBack, backLabel = 'Back to your order', live = false, onPaid, note }: {
++import { CheckoutMegy } from './CheckoutMegy';
++
++export function PaymentStep({ amount, order, summary, onBack, backLabel = 'Back to your order', live = false, onPaid, note, filesReceived = false }: {
+   amount: number | null;
+   /** A line under the title (e.g. the price changed while ordering). */
+   note?: string;
+@@ -50,6 +52,7 @@
+   /** A real order: "I've sent" records the payment (else it shows what it would send). */
+   live?: boolean;
+   /** The payment was recorded (`receiptError`: the receipt didn't go up, said). */
++  filesReceived?: boolean;
+   onPaid?: (receiptError: string | null) => void;
+ }) {
+   const [receipt, setReceipt] = useState<PickedReceipt | null>(null);
+@@ -129,6 +132,7 @@
+ 
+   return (
+     <ScrollView contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled" testID="pay-step">
++      {filesReceived && <><CheckoutMegy stage="received" /><Text accessibilityRole="header">Your album files have arrived.</Text></>}
+       {!live && <View style={styles.testNote}>
+         <Text style={styles.testNoteText} testID="pay-test-note">{order
+           ? `Test version: this is how paying order ${order.order_number} looks. The "I've sent" button only shows what it would send. It sends nothing.`
+diff --git a/mobile/src/components/checkout/Sending.tsx b/mobile/src/components/checkout/Sending.tsx
+--- a/mobile/src/components/checkout/Sending.tsx
++++ b/mobile/src/components/checkout/Sending.tsx
+@@ -13,6 +13,7 @@
+    Android keeps the app working until every file is in; the notification
+    then says how it went, even with the app open on another screen. When it
+    stops, the step and the error go to the shop (reportToShop.ts). */
++import { CheckoutMegy } from './CheckoutMegy';
+ import { useKeepAwake } from 'expo-keep-awake';
+ import { useEffect, useRef, useState } from 'react';
+ import { StyleSheet, Text, View } from 'react-native';
+@@ -45,6 +46,7 @@
+ }) {
+   useKeepAwake('megy-place-order');
+   const [frame, setFrame] = useState<{ progress: PlaceProgress; message: string }>(() => sendFrame(null, { step: 'order' }));
++  const [fileProgress, setFileProgress] = useState<PlaceProgress | null>(null);
+   const [background, setBackground] = useState(false);
+   const handlers = useRef({ onOrder, onSent, onFailed });
+   handlers.current = { onOrder, onSent, onFailed };
+@@ -73,8 +75,9 @@
+         lastStep = s.step;
+         const f = sendFrame(prev, s);
+         prev = f.progress;
+-        k.step(f);
+-        if (live) setFrame(f);
++        const bytes = s.step === 'transfer' ? { at: s.total ? s.acknowledged / s.total : 0, sending: false } : null;
++        k.step(bytes ? { ...f, progress: bytes } : f);
++        if (live) { setFrame(f); setFileProgress(bytes); }
+       };
+       // Loaded only here: it needs the phone's Skia and the live database.
+       // eslint-disable-next-line @typescript-eslint/no-require-imports
+@@ -105,10 +108,11 @@
+   }, []);
+   return (
+     <View style={styles.placing} testID="order-placing">
++      <CheckoutMegy />
+       <Text style={styles.h1}>{finishing ? 'Finishing your order' : 'Placing your order'}</Text>
+       <Text style={styles.notice} testID="order-placing-notice">{placingNotice(planClipCodes(plan).length, finishing)}</Text>
+       <Text style={styles.placingStep} accessibilityLiveRegion="polite">{frame.message}</Text>
+-      <PlaceProgressBar progress={frame.progress} note={background ? BACKGROUND_NOTE : KEEP_OPEN_NOTE} />
++      <PlaceProgressBar progress={fileProgress ?? frame.progress} note={background ? BACKGROUND_NOTE : KEEP_OPEN_NOTE} />
+     </View>
+   );
+ }
+diff --git a/mobile/src/guide/GuideHint.tsx b/mobile/src/guide/GuideHint.tsx
+--- a/mobile/src/guide/GuideHint.tsx
++++ b/mobile/src/guide/GuideHint.tsx
+@@ -1,71 +1,57 @@
+-import { useIsFocused } from 'expo-router';
+-import { useEffect, useRef, useState } from 'react';
+-import { Animated, AppState, Pressable, StyleSheet, Text, View } from 'react-native';
+-import { useReduceMotion } from '../lib/reduceMotion';
+-import { colors } from '../lib/theme';
+-import { useAlbumGuide } from './GuideProvider';
+-
+-type Props = { children: string; side?: 'above' | 'below' };
+-const tile = 56;
+-const last = 6;
+-// Hold each drawing until the next one is due. One native animation moves the
+-// strip inside its clipping view; scrolling and typing never drive its frames.
+-const stops = [0];
+-const offsets = [0];
+-for (let i = 1; i <= last; i++) {
+-  stops.push(i / last - 0.0001, i / last);
+-  offsets.push(-(i - 1) * tile, -i * tile);
+-}
+-
+-export function GuideHint(props: Props) {
+-  const end = useAlbumGuide();
+-  return end ? <FocusedHint {...props} dismiss={() => end('off')} /> : null;
+-}
+-
+-function FocusedHint(props: Props & { dismiss: () => void }) {
+-  const focused = useIsFocused();
+-  return focused ? <Hint {...props} key={props.children} /> : null;
+-}
+-
+-function Hint({ children, side = 'above', dismiss }: Props & { dismiss: () => void }) {
+-  const still = useReduceMotion();
+-  const [loaded, setLoaded] = useState(false);
+-  const progress = useRef(new Animated.Value(0)).current;
+-  useEffect(() => {
+-    if (!loaded) return;
+-    if (still || AppState.currentState !== 'active') { progress.setValue(1); return; }
+-    const turn = Animated.timing(progress, { toValue: 1, duration: 520, useNativeDriver: true, isInteraction: false });
+-    turn.start();
+-    const sub = AppState.addEventListener('change', state => {
+-      if (state !== 'active') { turn.stop(); progress.setValue(1); }
+-    });
+-    return () => { sub.remove(); turn.stop(); };
+-  }, [loaded, still, progress]);
+-  const below = side === 'below';
+-  return (
+-    <View style={[styles.row, below && styles.below]} testID="album-guide">
+-      <View style={styles.clip} pointerEvents="none" importantForAccessibility="no-hide-descendants">
+-        <Animated.Image
+-          source={below ? require('../../assets/guide/below.png') : require('../../assets/guide/above.png')}
+-          resizeMode="stretch" fadeDuration={0} onLoad={() => setLoaded(true)}
+-          style={{ width: tile * (last + 1), height: tile, transform: [
+-            { translateX: still ? -tile * last : progress.interpolate({ inputRange: stops, outputRange: offsets }) },
+-          ] }}
+-        />
+-      </View>
+-      <Text style={styles.hint}>{children}</Text>
+-      <Pressable accessibilityRole="button" onPress={dismiss} style={styles.dismiss} testID="turn-off-guide">
+-        <Text style={styles.link}>Turn off guide</Text>
+-      </Pressable>
+-    </View>
+-  );
+-}
+-
+-const styles = StyleSheet.create({
+-  row: { flexDirection: 'row-reverse', alignItems: 'center', alignSelf: 'stretch', gap: 6, paddingHorizontal: 4, backgroundColor: '#FFF5EC', borderRadius: 12 },
+-  below: { flexDirection: 'row' },
+-  clip: { width: tile, height: tile, overflow: 'hidden' },
+-  hint: { flex: 1, color: colors.text, fontSize: 14, fontWeight: '600' },
+-  dismiss: { minHeight: 44, maxWidth: 82, justifyContent: 'center', paddingHorizontal: 5 },
+-  link: { color: '#874427', fontSize: 13, textDecorationLine: 'underline' },
+-});
++import { useIsFocused } from 'expo-router';
++import { useEffect, useMemo, useRef, useState, type ComponentRef, type ReactNode } from 'react';
++import { Pressable, StyleSheet, Text, View } from 'react-native';
++import { colors } from '../lib/theme';
++import { GuideSprite, TILE, useGuideFlight, type Perch } from './GuideFlight';
++import { useAlbumGuide } from './GuideProvider';
++
++function Landing({ right }: { right: boolean }) {
++  const motion = useGuideFlight();
++  const view = useRef<ComponentRef<typeof View>>(null);
++  const [docked, dock] = useState(false);
++  const perch = useMemo<Perch>(() => ({ view, below: right, dock }), [right]);
++  useEffect(() => {
++    if (!motion || motion.still) return;
++    const flight = motion.controls.current;
++    flight?.attach(perch);
++    return () => flight?.detach(perch);
++  }, [motion, perch]);
++  return <View ref={view} collapsable={false} pointerEvents="none" style={styles.perch}
++    onLayout={() => motion?.controls.current?.layout(perch)}>
++    {(!motion || motion.still || docked) && <GuideSprite below={right} />}
++  </View>;
++}
++
++export function GuideTarget({ hint, right = false, children, top = false }: {
++  hint?: string | false | null; right?: boolean; children: ReactNode; top?: boolean;
++}) {
++  const end = useAlbumGuide();
++  const focus = useIsFocused();
++  const visible = !!hint && !!end && focus;
++  return <View style={styles.wrap}>
++    {visible && <View style={styles.note} testID="album-guide">
++      <Text style={styles.hint}>{hint}</Text>
++      <Pressable accessibilityRole="button" onPress={() => end('off')} style={styles.dismiss} testID="turn-off-guide">
++        <Text style={styles.link}>Turn off guide</Text>
++      </Pressable>
++    </View>}
++    <View style={[styles.row, top && styles.top]}>
++      {visible && !right && <Landing key={'left-' + hint} right={false} />}
++      <View key="action" style={styles.action}>{children}</View>
++      {visible && right && <Landing key={'right-' + hint} right />}
++    </View>
++  </View>;
++}
++
++export function GuideHint({ children, side }: { children: string; side?: 'above' | 'below' }) {
++  return <GuideTarget hint={children} right={side === 'below'}>{null}</GuideTarget>;
++}
++const styles = StyleSheet.create({
++  wrap: { alignSelf: 'stretch' },
++  note: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, backgroundColor: '#FFF5EC', borderRadius: 12 },
++  row: { flexDirection: 'row', alignItems: 'center' }, top: { alignItems: 'flex-start' }, action: { flex: 1, minWidth: 0 },
++  perch: { width: TILE, height: TILE },
++  hint: { flex: 1, color: colors.text, fontSize: 14, fontWeight: '600' },
++  dismiss: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 4 },
++  link: { color: '#874427', fontSize: 13, textDecorationLine: 'underline' },
++});
+diff --git a/mobile/src/guide/GuideProvider.tsx b/mobile/src/guide/GuideProvider.tsx
+--- a/mobile/src/guide/GuideProvider.tsx
++++ b/mobile/src/guide/GuideProvider.tsx
+@@ -1,3 +1,4 @@
++import { GuideFlightHost } from './GuideFlight';
+ import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
+ import { Alert } from 'react-native';
+ import type { KeyValueStore } from '@web/shared/platform';
+@@ -29,5 +30,5 @@
+     }
+     setEnabled(false);
+   }, [store]);
+-  return <Guide.Provider value={enabled ? end : null}>{children}</Guide.Provider>;
++  return <Guide.Provider value={enabled ? end : null}><GuideFlightHost enabled={enabled}>{children}</GuideFlightHost></Guide.Provider>;
+ }
+diff --git a/mobile/src/lib/checkout/backgroundSend.ts b/mobile/src/lib/checkout/backgroundSend.ts
+--- a/mobile/src/lib/checkout/backgroundSend.ts
++++ b/mobile/src/lib/checkout/backgroundSend.ts
+@@ -33,7 +33,7 @@
+ /** Back while the order is being sent (MP-2026-9M5572U): it keeps going, so
+  *  the question says so and offers to stay. */
+ export const LEAVE_SENDING_TITLE = 'Your order is still sending';
+-export const LEAVE_SENDING_LINE = "It keeps going if you leave this screen or use other apps, and a notification tells you when it's done. Don't close the app until then.";
++export const LEAVE_SENDING_LINE = "It keeps going if you leave this screen or use other apps, and a notification tells you when it's done. You can dismiss MEGY while the files are being sent.";
+ export const STAY_HERE = 'Stay here';
+ export const LEAVE_SCREEN = 'Leave this screen';
+ 
+diff --git a/mobile/src/lib/checkout/phoneSend.ts b/mobile/src/lib/checkout/phoneSend.ts
+--- a/mobile/src/lib/checkout/phoneSend.ts
++++ b/mobile/src/lib/checkout/phoneSend.ts
+@@ -32,6 +32,8 @@
+ import type { PickedReceipt } from './receipt';
+ import { sendOrder, sendPayment, type ClipSender, type PlacedOrder, type SendDb, type SendStep } from './sendOrder';
+ import type { SentFiles } from './sentFiles';
++import { makePhoneTransfers } from './phoneTransfers';
++import { confirmOrderFiles, readOrderReceipt } from './orderReceipt';
+ import { createOnlyUpload } from './storage';
+ 
+ const db = supabase as unknown as SendDb;
+@@ -55,7 +57,7 @@
+ 
+ /** Place order: the files made on this phone, the order sent. `placed`: the
+  *  order a failed try already made (reused, never a second one). */
+-export async function sendFromPhone(o: {
++export type PhoneOrder = {
+   plan: PlaceOrderPlan;
+   album: CheckoutAlbum;
+   cover: CoverType;
+@@ -66,7 +68,8 @@
+   sent?: SentFiles;
+   onStep: (s: SendStep) => void;
+   onOrder: (order: PlacedOrder) => void;
+-}): Promise<{ order: PlacedOrder; paidByTester: boolean; paidByBooking?: boolean }> {
++};
++export async function runPhoneOrder(o: PhoneOrder): Promise<{ order: PlacedOrder; paidByTester: boolean; paidByBooking?: boolean }> {
+   // The album's fonts first: one still downloading (or never got on this
+   // phone) would make the check below stop the order.
+   const fonts = await ensureAlbumFonts(fontStore, [...o.album.pages, o.album.coverFront]);
+@@ -97,7 +100,24 @@
+     const opens = await photosOpenWhole(wanted, (done, total) => o.onStep({ step: 'photosCheck', done, total })).catch(() => null);
+     const broken = opens ? firstNotWhole(used, o.album.photoUris, opens) : null;
+     if (broken) throw new PhotoGoneError(broken, !!o.placed);
+-    return await sendOrder(o.plan, { db, upload, makeCover: files.makeCover, makePages: files.makePages, onStep: o.onStep, onOrder: o.onOrder, clips, sent: o.sent }, o.placed);
++    const owner = String(o.plan.orderRow.user_id);
++    const id = String(o.placed?.id ?? o.plan.orderRow.id);
++    const transfer = makePhoneTransfers(owner, id, o.onStep);
++    const receipt = o.placed ? await readOrderReceipt(id, owner) : null;
++    const uploaded = new Set<string>();
++    if (receipt && !receipt.missing.includes('cover')) uploaded.add(id + '-cover.pdf');
++    if (receipt && !receipt.missing.includes('pages')) uploaded.add(id + '.pdf');
++    const sent = receipt ? { has: (path: string) => uploaded.has(path), add: (path: string) => {uploaded.add(path);o.sent?.add(path);} } : o.sent;
++    const result = await sendOrder(o.plan, {
++      db, onStep: o.onStep, onOrder: o.onOrder, sent,
++      upload: async (bucket, path, _body, opts) => { await transfer.print(bucket, path, opts.contentType); return null; },
++      makeCover: number => transfer.prepare('cover', () => files.makeCover(number)),
++      makePages: progress => transfer.prepare('pages', () => files.makePages(progress)),
++      clips: { ...clips, upload: (codes, progress) => clipStore.uploadStagedClips(codes, progress, transfer.video) },
++    }, o.placed);
++    await confirmOrderFiles(result.order.id, owner);
++    await transfer.clear().catch(() => {});
++    return result;
+   } finally {
+     files.dispose();
+     drawer.dispose();
+@@ -105,6 +125,11 @@
+ }
+ 
+ /** "I've sent ₱X": the receipt (if any) read from the phone, then the payment recorded. */
++export async function sendFromPhone(o: PhoneOrder) {
++  const { startSavedOrder } = await import('./savedSend');
++  return startSavedOrder(o);
++}
++
+ export async function sendPaymentFromPhone(plan: PaymentSubmitPlan, receipt: PickedReceipt | null): Promise<{ receiptError: string | null }> {
+   let bytes: Uint8Array | null = null;
+   if (plan.upload && receipt) {
+diff --git a/mobile/src/lib/checkout/placeRun.ts b/mobile/src/lib/checkout/placeRun.ts
+--- a/mobile/src/lib/checkout/placeRun.ts
++++ b/mobile/src/lib/checkout/placeRun.ts
+@@ -71,6 +71,12 @@
+  *  the website shows for it (placeOrder's advance and setPrepMsg). */
+ export function sendFrame(prev: PlaceProgress | null, s: SendStep): { progress: PlaceProgress; message: string } {
+   switch (s.step) {
++    case 'transfer': {
++      const mb = (n: number) => (n / 1048576).toFixed(1);
++      const progress = forward(prev, prev?.at ?? PLACE_AT.start, false);
++      const status = s.waiting ? 'Waiting to reconnect' : 'Sending ' + s.label;
++      return { progress, message: status + ' · ' + mb(s.acknowledged) + ' of ' + mb(s.total) + ' MiB received' };
++    }
+     case 'photosCheck': return { progress: forward(prev, PLACE_AT.start), message: photosCheckLabel(s.done, s.total) };
+     case 'order': return { progress: forward(prev, PLACE_AT.start), message: 'Placing your order…' };
+     case 'cover': return { progress: forward(prev, PLACE_AT.cover), message: 'Making your cover…' };
+diff --git a/mobile/src/lib/checkout/sendOrder.ts b/mobile/src/lib/checkout/sendOrder.ts
+--- a/mobile/src/lib/checkout/sendOrder.ts
++++ b/mobile/src/lib/checkout/sendOrder.ts
+@@ -65,6 +65,7 @@
+ export type CreateOnlyUpload = (bucket: string, path: string, body: Uint8Array, opts: { contentType: string; cacheControl?: string; reportExisting?: boolean }) => Promise<{ message: string; alreadyThere?: boolean } | null>;
+ 
+ export type SendStep =
++  | { step: 'transfer'; label: string; acknowledged: number; total: number; waiting: boolean }
+   | { step: 'photosCheck'; done: number; total: number }
+   | { step: 'order' }
+   | { step: 'cover' }
+@@ -224,7 +225,7 @@
+     if (isAffiliateCodeGoneError(error)) throw new AffiliateCodeGoneError(error?.message ?? '');
+     if (error) throw new Error(isNoConnection(error.message) ? ORDER_OFFLINE : orderRefusedWords(error.message));
+     order = data as PlacedOrder;
+-    deps.onOrder?.(order);
++    await deps.onOrder?.(order);
+   }
+   const id = order.id;
+   const named = (s: string) => s.split(ORDER_ID).join(id);
+diff --git a/mobile/src/lib/memories/clips.ts b/mobile/src/lib/memories/clips.ts
+--- a/mobile/src/lib/memories/clips.ts
++++ b/mobile/src/lib/memories/clips.ts
+@@ -593,7 +593,7 @@
+     return p;
+   }
+ 
+-  async function runUploadStagedClips(codes: string[], onProgress?: ClipUploadProgress): Promise<{ uploaded: string[]; replaced: string[] }> {
++  async function runUploadStagedClips(codes: string[], onProgress?: ClipUploadProgress, sendFile = uploadClip): Promise<{ uploaded: string[]; replaced: string[] }> {
+     const unique = [...new Set(codes)];
+     await ensureClipsTranscoded(unique, (dn, t) => onProgress?.(dn, t, 'compress'));
+     const stagedByCode = new Map<string, StagedClip>();
+@@ -611,7 +611,7 @@
+         continue;
+       }
+       const needsUpload = !clip.uploaded || !(await clipInBucket(code, clip.ext));
+-      if (needsUpload) await uploadClip(clip);
++      if (needsUpload) await sendFile(clip);
+       await markClipUploaded(clip.code);
+       uploaded.push(clip.code);
+       if (clip.replace) replaced.push(clip.code);
+@@ -622,8 +622,8 @@
+   }
+ 
+   /** uploadStagedClips: shrink what is left, then upload every kept video. */
+-  function uploadStagedClips(codes: string[], onProgress?: ClipUploadProgress) {
+-    return serializeUploads(() => runUploadStagedClips(codes, onProgress));
++  function uploadStagedClips(codes: string[], onProgress?: ClipUploadProgress, sendFile = uploadClip) {
++    return serializeUploads(() => runUploadStagedClips(codes, onProgress, sendFile));
+   }
+ 
+   /** findMissingClips: neither on this phone nor in the cloud. */
+diff --git a/mobile/test/askForPhotos.test.tsx b/mobile/test/askForPhotos.test.tsx
+--- a/mobile/test/askForPhotos.test.tsx
++++ b/mobile/test/askForPhotos.test.tsx
+@@ -21,6 +21,8 @@
+ import { AskForPhotos, forgetWontAsk, QUESTION_SHOWN_MS, WONT_ASK_LINE } from '../src/components/AskForPhotos';
+ import { SETTINGS_HOW } from '../src/lib/pickWords';
+ 
++jest.mock('expo-router', () => ({ useIsFocused: () => true }));
++
+ /** What the app hears while it asks: Android's permission screen puts it in
+  *  the background, for `ms`. The phone's clock, moved by hand. */
+ let listeners: ((s: AppStateStatus) => void)[] = [];
+diff --git a/mobile/test/backgroundSend.test.tsx b/mobile/test/backgroundSend.test.tsx
+--- a/mobile/test/backgroundSend.test.tsx
++++ b/mobile/test/backgroundSend.test.tsx
+@@ -371,7 +371,7 @@
+     for (const p of ['FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_DATA_SYNC', 'POST_NOTIFICATIONS']) {
+       expect(manifest).toContain(`<uses-permission android:name="android.permission.${p}" />`);
+     }
+-    expect(manifest).toMatch(/<service\s+android:name="expo\.modules\.megyorderkeeper\.OrderKeeperService"\s+android:exported="false"\s+android:foregroundServiceType="dataSync" \/>/);
++    expect(manifest).toMatch(/<service\s+android:name="expo\.modules\.megyorderkeeper\.OrderKeeperService"\s+android:exported="false"\s+android:stopWithTask="false"\s+android:foregroundServiceType="dataSync" \/>/);
+     expect(read(`${KT}/OrderKeeperService.kt`)).toContain('ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC');
+     const app = JSON.parse(read('mobile/app.json')) as { expo: { android: { blockedPermissions: string[] } } };
+     for (const p of ['FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_DATA_SYNC', 'POST_NOTIFICATIONS']) {
+diff --git a/mobile/test/megyMagazine.test.tsx b/mobile/test/megyMagazine.test.tsx
+--- a/mobile/test/megyMagazine.test.tsx
++++ b/mobile/test/megyMagazine.test.tsx
+@@ -21,7 +21,7 @@
+   photosPerPage: undefined, miniPages: 16 as number,
+   setAlbumTitle: jest.fn(), setAlbumSize: jest.fn(), setMiniPages: jest.fn(),
+ };
+-jest.mock('expo-router', () => ({ router: { push: jest.fn() }, useFocusEffect: () => {}, useLocalSearchParams: () => ({}) }));
++jest.mock('expo-router', () => ({ router: { push: jest.fn() }, useIsFocused: () => true, useFocusEffect: () => {}, useLocalSearchParams: () => ({}) }));
+ jest.mock('../src/builder/BuilderProvider', () => {
+   const { memoryStore } = jest.requireActual('../src/builder/deviceStore') as typeof import('../src/builder/deviceStore');
+   return { useBuilder: () => ({ builder: mockBuilder, platform: { deviceStore: memoryStore() } }) };
+diff --git a/mobile/test/miniPages24.test.tsx b/mobile/test/miniPages24.test.tsx
+--- a/mobile/test/miniPages24.test.tsx
++++ b/mobile/test/miniPages24.test.tsx
+@@ -21,7 +21,7 @@
+   photosPerPage: undefined, miniPages: 16 as number,
+   setAlbumTitle: jest.fn(), setAlbumSize: jest.fn(), setMiniPages: jest.fn(),
+ };
+-jest.mock('expo-router', () => ({ router: { push: jest.fn() }, useFocusEffect: () => {}, useLocalSearchParams: () => ({}) }));
++jest.mock('expo-router', () => ({ router: { push: jest.fn() }, useIsFocused: () => true, useFocusEffect: () => {}, useLocalSearchParams: () => ({}) }));
+ jest.mock('../src/builder/BuilderProvider', () => {
+   const { memoryStore } = jest.requireActual('../src/builder/deviceStore') as typeof import('../src/builder/deviceStore');
+   return { useBuilder: () => ({ builder: mockBuilder, platform: { deviceStore: memoryStore() } }) };
+diff --git a/mobile/test/photoCheck.test.ts b/mobile/test/photoCheck.test.ts
+--- a/mobile/test/photoCheck.test.ts
++++ b/mobile/test/photoCheck.test.ts
+@@ -93,7 +93,7 @@
+     const whole = src.indexOf('if (broken) throw new PhotoGoneError(broken, !!o.placed);');
+     expect(check).toBeGreaterThan(0);
+     expect(whole).toBeGreaterThan(check);
+-    expect(whole).toBeLessThan(src.indexOf('return await sendOrder(o.plan,'));
++    expect(whole).toBeLessThan(src.indexOf('await sendOrder(o.plan,'));
+     expect(src).toContain("const opens = await photosOpenWhole(wanted, (done, total) => o.onStep({ step: 'photosCheck', done, total })).catch(() => null);");
+   });
+ });
+diff --git a/mobile/test/playRelease.test.ts b/mobile/test/playRelease.test.ts
+--- a/mobile/test/playRelease.test.ts
++++ b/mobile/test/playRelease.test.ts
+@@ -137,8 +137,8 @@
+     // 124 adds Move Page and keeps booklet edits within the chosen sheet count.
+     // 125 introduces the first-album Megy guide and retires the sample album.
+     // 127 moves new album video uploads to Megy's private R2 storage.
+-    expect(play.android.versionCode).toBe(128);
+-    expect(play.version).toBe('2.2.8');
++    expect(play.android.versionCode).toBe(129);
++    expect(play.version).toBe('2.2.9');
+   });
+ 
+   it('everything else is the dev build\'s: screens, permissions, plugins (and the signing, and saying it is the Play build)', () => {
+diff --git a/mobile/test/startsAt.test.tsx b/mobile/test/startsAt.test.tsx
+--- a/mobile/test/startsAt.test.tsx
++++ b/mobile/test/startsAt.test.tsx
+@@ -13,7 +13,7 @@
+ const mockRpc: { answer: { data: unknown; error: unknown } | 'throw'; launch: { data: unknown; error: unknown }; asked: string[] } = {
+   answer: { data: null, error: null }, launch: { data: null, error: null }, asked: [],
+ };
+-jest.mock('expo-router', () => ({ router: { push: jest.fn() }, useFocusEffect: () => {}, useLocalSearchParams: () => ({}) }));
++jest.mock('expo-router', () => ({ router: { push: jest.fn() }, useIsFocused: () => true, useFocusEffect: () => {}, useLocalSearchParams: () => ({}) }));
+ jest.mock('../src/builder/BuilderProvider', () => {
+   const builder = { albumTitle: 'Our trip', albumSize: '8x8', albumPages: [], coverFront: null, setAlbumTitle: () => {}, setAlbumSize: () => {} };
+   const { memoryStore } = jest.requireActual('../src/builder/deviceStore') as typeof import('../src/builder/deviceStore');
+diff --git a/mobile/test/wizardDoubleTap.test.tsx b/mobile/test/wizardDoubleTap.test.tsx
+--- a/mobile/test/wizardDoubleTap.test.tsx
++++ b/mobile/test/wizardDoubleTap.test.tsx
+@@ -15,6 +15,7 @@
+ const mockNav = { push: jest.fn() };
+ jest.mock('expo-router', () => ({
+   router: { push: (...a: unknown[]) => mockNav.push(...a) },
++  useIsFocused: () => true,
+   // On top once, as the screen opens.
+   useFocusEffect: (fn: () => void) => { const { useEffect: on } = jest.requireActual('react'); on(() => fn(), []); },
+   useLocalSearchParams: () => ({}),
