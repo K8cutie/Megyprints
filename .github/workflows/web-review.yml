@@ -1,0 +1,54 @@
+name: Web release review
+on:
+  workflow_dispatch:
+    inputs:
+      verified_commit:
+        description: Full main commit to verify for review
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: web-release-review
+  cancel-in-progress: false
+jobs:
+  regression:
+    if: github.ref == 'refs/heads/main' && inputs.verified_commit == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TZ: Asia/Manila
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install locked dependencies
+        run: npm ci --legacy-peer-deps --no-audit --no-fund > "$RUNNER_TEMP/install.log" 2>&1
+      - name: Run tests and check every suite was collected
+        run: |
+          set -eu
+          npm test -- --maxWorkers=4 --reporter=json --outputFile="$RUNNER_TEMP/report.json" > "$RUNNER_TEMP/test.log" 2>&1
+          node .github/checks/verify-report.mjs "$RUNNER_TEMP/report.json"
+          node .github/checks/guard.test.mjs "$RUNNER_TEMP/report.json"
+      - name: Typecheck and build
+        run: npm run build > "$RUNNER_TEMP/build.log" 2>&1
+      - name: Verify an isolated local preview
+        run: node .github/checks/preview.mjs
+  approval:
+    needs: regression
+    if: github.ref == 'refs/heads/main' && inputs.verified_commit == github.sha
+    environment: Production
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Reject stale approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')
+          test "$head" = "$GITHUB_SHA"
+          echo 'Review completed. No deployment was requested.' >> "$GITHUB_STEP_SUMMARY"
